@@ -38,7 +38,7 @@ BEFORE UPDATE ON cases
 FOR EACH ROW EXECUTE FUNCTION check_case_evidence();
 
 -- ==========================================
--- ★★ ЖУРНАЛ ИЗМЕНЕНИЙ (History Table)
+-- ЖУРНАЛ ИЗМЕНЕНИЙ (History Table)
 -- ==========================================
 CREATE TABLE IF NOT EXISTS cases_history (
     id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
