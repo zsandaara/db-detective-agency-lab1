@@ -172,3 +172,76 @@ docker compose exec db pg_dump -U postgres -Fc app > backup.dump
 **Создание бэкапа:**
 ```bash
 docker compose exec -T db pg_dump -U postgres -Fc app > backup.dump
+
+## Производительность (Лаба 5)
+
+### Данные
+
+В `db/30_bigdata.sql` сгенерировано **100 000 дел** в таблице `cases` (итого 100 011 строк с учётом сида). Генерация использует `generate_series`, `setseed(0.5)` для воспроизводимости и `SET session_replication_role = replica` на время загрузки — чтобы отключить `trg_log_cases`, который иначе пишет 100 000 строк в `cases_history` и сильно замедляет вставку. После загрузки выполняется `VACUUM ANALYZE cases`.
+
+### Планы «до» (Seq Scan)
+
+Замеры из `demo/lab5.sql`:
+
+| Запрос | План | Время |
+|---|---|---|
+| Дела клиента 42 | Seq Scan | 100.28 мс |
+| Дела детектива 5 в работе | Seq Scan | 28.46 мс |
+| Дела за январь 2025 | Seq Scan | 32.35 мс |
+| `LIKE '%12345%'` (индекс не помогает) | Seq Scan | 40.42 мс |
+
+### Индексы (`db/31_indexes.sql`)
+
+| Индекс | Колонки | Зачем |
+|---|---|---|
+| `idx_cases_client_id` | `cases(client_id)` | FK, поиск дел клиента |
+| `idx_cases_detective_id` | `cases(detective_id)` | FK, поиск дел детектива |
+| `idx_cases_detective_status` | `cases(detective_id, status)` | составной: дела детектива в работе |
+| `idx_cases_opened_at` | `cases(opened_at)` | диапазон дат открытия |
+| `idx_cases_open` | `cases(opened_at) WHERE status = 'В работе'` | ★ частичный |
+| `idx_cases_covering` | `cases(client_id) INCLUDE (title, status)` | ★ покрывающий, Index Only Scan |
+| `idx_cases_title_lower` | `cases(lower(title))` | ★ функциональный |
+| `idx_cases_title_gin` | `to_tsvector('russian', title)` | ★★ GIN, полнотекстовый поиск |
+| `idx_evidence_case_id` | `evidence(case_id)` | FK |
+| `idx_suspects_case_id` | `suspects(case_id)` | FK |
+| `idx_interrogations_detective_id` | `interrogations(detective_id)` | FK |
+| `idx_interrogations_suspect_id` | `interrogations(suspect_id)` | FK |
+| `idx_interrogations_case_id` | `interrogations(case_id)` | FK |
+
+### Таблица «до / после»
+
+| Запрос | До индекса | После индекса | Узел плана «после» |
+|---|---|---|---|
+| Дела клиента 42 | Seq Scan, 100.28 мс | Index Scan, 0.34 мс | `idx_cases_client_id` |
+| Дела детектива 5 в работе | Seq Scan, 28.46 мс | Index Scan, 5.42 мс | `idx_cases_detective_status` |
+| Дела за январь 2025 | Seq Scan, 32.35 мс | Index Scan, 7.04 мс | `idx_cases_opened_at` |
+| Покрывающий `SELECT client_id, title, status ...` | Seq Scan | Index Only Scan, 0.17 мс | `idx_cases_covering` |
+| Полнотекстовый `to_tsvector @@ to_tsquery` | — | Bitmap Index Scan, 0.43 мс | `idx_cases_title_gin` |
+
+### Когда индекс не помогает
+
+`SELECT * FROM cases WHERE title LIKE '%12345%'` — **Seq Scan** (40.42 мс), потому что:
+- btree не используется для `LIKE` с ведущим `%` — условие не задаёт диапазон ключей;
+- GIN по `to_tsvector` не используется для `LIKE` — он предназначен для полнотекстового оператора `@@`.
+
+Для поиска по подстроке нужен либо `pg_trgm` + GIN/GiST, либо полнотекстовый поиск через `to_tsvector @@ to_tsquery`.
+
+### Размеры
+
+| Объект | Размер |
+|---|---|
+| `cases` (таблица) | 24 MB |
+| индексы (все) | 27 MB |
+| `cases` (таблица + все индексы) | 51 MB |
+
+Замеры выполняются в `demo/lab5.sql` через `pg_size_pretty(pg_total_relation_size('cases'))` и `pg_size_pretty(pg_relation_size(...))`.
+
+### ★ Особые индексы
+
+- **Частичный** `idx_cases_open` используется для `WHERE status = 'В работе' AND opened_at >= ...` (шаг 9). Он меньше полного `idx_cases_opened_at`, потому что содержит только ~30% строк.
+- **Покрывающий** `idx_cases_covering` даёт `Index Only Scan` для `SELECT client_id, title, status FROM cases WHERE client_id = 42` (шаг 10, 0.17 мс). Для этого после загрузки выполнен `VACUUM ANALYZE cases`.
+
+### ★★ GIN (полнотекстовый поиск)
+
+`CREATE INDEX idx_cases_title_gin ON cases USING gin (to_tsvector('russian', title))`.
+Запрос `to_tsvector('russian', title) @@ to_tsquery('russian', 'дело & 12345')` использует `Bitmap Index Scan` по GIN (шаг 11, 0.43 мс). Для сравнения `LIKE '%12345%'` — `Seq Scan` (шаг 12, 40.42 мс).
